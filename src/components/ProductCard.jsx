@@ -2,16 +2,18 @@ import React from "react";
 import { Plus, Minus, Image as ImageIcon } from "lucide-react";
 import { C } from "../ui";
 
-const fmt = (n) => Number(n || 0).toLocaleString("es-AR", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const fmt = (n) => { const v = Number(n || 0); return v.toLocaleString("es-AR", { minimumFractionDigits: Number.isInteger(v) ? 0 : 2, maximumFractionDigits: 2 }); };
 export const precioEfectivo = (p) => (p.enOferta && p.precioOferta > 0 ? p.precioOferta : p.price);
 
 const fotoTrama = {
   backgroundImage: "repeating-linear-gradient(135deg, rgba(27,79,156,.045) 0 1px, transparent 1px 11px)",
 };
 
-export default function ProductCard({ product: p, subcat, qty, onAdd, onDec, onOpen, vista = "grid" }) {
+export default function ProductCard({ product: p, subcat, qty, onAdd, onDec, onOpen, vista = "grid", mas = false }) {
   const precio = precioEfectivo(p);
   const enOferta = !!p.enOferta;
+  const pctOff = enOferta && p.price > 0 && precio < p.price ? Math.round((1 - precio / p.price) * 100) : 0;
+  const pocoStock = p.stock > 0 && p.stock <= 5;
   const tieneVariantes = p.modifiers && p.modifiers.length > 0;
   const qtyMostrada = tieneVariantes ? 0 : qty;
 
@@ -20,7 +22,7 @@ export default function ProductCard({ product: p, subcat, qty, onAdd, onDec, onO
 
   if (vista === "lista") {
     return (
-      <div onClick={onOpen} style={{
+      <div className="tap" onClick={onOpen} style={{
         display: "flex", alignItems: "center", gap: 12, background: "#fff", border: `1.5px solid ${C.borde}`,
         borderRadius: 15, padding: 9, cursor: "pointer",
       }}>
@@ -60,7 +62,7 @@ export default function ProductCard({ product: p, subcat, qty, onAdd, onDec, onO
   }
 
   return (
-    <div onClick={onOpen} style={{
+    <div className="tap" onClick={onOpen} style={{
       background: "#fff", border: `1.5px solid ${C.borde}`, borderRadius: 16, padding: 8,
       display: "flex", flexDirection: "column", cursor: "pointer",
     }}>
@@ -74,7 +76,12 @@ export default function ProductCard({ product: p, subcat, qty, onAdd, onDec, onO
         )}
         {enOferta && (
           <div style={{ position: "absolute", top: 6, left: 6, background: C.rojo, color: "#fff", fontSize: 9, fontWeight: 900, letterSpacing: "0.06em", padding: "4px 7px", borderRadius: 6 }}>
-            OFERTA
+            {pctOff > 0 ? `${pctOff}% OFF` : "OFERTA"}
+          </div>
+        )}
+        {!enOferta && mas && (
+          <div style={{ position: "absolute", top: 6, left: 6, background: C.azul, color: "#fff", fontSize: 9, fontWeight: 900, letterSpacing: "0.06em", padding: "4px 7px", borderRadius: 6 }}>
+            MÁS PEDIDO
           </div>
         )}
         {qtyMostrada > 0 ? (
@@ -111,7 +118,11 @@ export default function ProductCard({ product: p, subcat, qty, onAdd, onDec, onO
       }}>
         {p.name}
       </div>
-      {subcat && <div style={{ fontSize: 11.5, fontWeight: 600, color: C.textoTenue, marginTop: 2 }}>{subcat}</div>}
+      {pocoStock ? (
+        <div style={{ fontSize: 11.5, fontWeight: 800, color: C.ambar, marginTop: 2 }}>¡Quedan {p.stock}!</div>
+      ) : subcat ? (
+        <div style={{ fontSize: 11.5, fontWeight: 600, color: C.textoTenue, marginTop: 2 }}>{subcat}</div>
+      ) : null}
     </div>
   );
 }

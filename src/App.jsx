@@ -1275,6 +1275,7 @@ export default function PuntoDeVenta() {
             {[
               { id: "historial", label: "Historial", icon: Receipt },
               { id: "mayoristas", label: "Mayoristas", icon: Truck },
+              { id: "clientes", label: "Clientes", icon: Users },
               { id: "catalogoAdmin", label: "Catálogo", icon: ImageIcon },
               { id: "equipo", label: "Equipo", icon: Users },
               { id: "avisos", label: "Avisos", icon: MessageSquare },
@@ -1373,6 +1374,7 @@ export default function PuntoDeVenta() {
         {tab === "cargarStock" && (
           <CargarStockTab products={products} compras={compras} onCargar={cargarStockConCosto} />
         )}
+        {tab === "clientes" && <ClientesTab />}
         {tab === "precios" && <PreciosTab products={products} categories={categories} onAplicar={aplicarPrecios} />}
         {tab === "presupuestos" && (
           <PresupuestosTab products={products} presupuestos={presupuestos} onGenerar={generarPresupuesto} onVer={setPresupuestoGenerado} onEliminar={eliminarPresupuesto} />
@@ -4110,6 +4112,112 @@ function BarRow({ label, value, max }) {
   );
 }
 
+// ---------------- Clientes (se arma solo con los pedidos del catálogo) ----------------
+
+function ClientesTab() {
+  const [lista, setLista] = useState(null);
+  const [q, setQ] = useState("");
+  const [filtro, setFiltro] = useState("todos"); // todos | envio | retiro
+  const [orden, setOrden] = useState("reciente"); // reciente | pedidos | total
+
+  const cargar = async () => {
+    try {
+      const f = await getData("clientes");
+      setLista(Array.isArray(f) ? f : []);
+    } catch (e) { setLista([]); }
+  };
+  useEffect(() => { cargar(); }, []);
+
+  if (lista === null) return <div style={{ padding: 24, color: "#8AA2BC" }}>Cargando clientes...</div>;
+
+  const visibles = buscar(
+    lista.filter((c) => filtro === "todos" || c.ultimaEntrega === filtro),
+    q, (c) => `${c.nombre} ${c.telefono || ""} ${c.direccion || ""}`,
+  ).sort((a, b) => {
+    if (q) return 0;
+    if (orden === "pedidos") return (b.pedidos || 0) - (a.pedidos || 0);
+    if (orden === "total") return (b.totalComprado || 0) - (a.totalComprado || 0);
+    return new Date(b.ultimoPedido || 0) - new Date(a.ultimoPedido || 0);
+  });
+  const conEnvio = lista.filter((c) => c.direccion).length;
+  const recurrentes = lista.filter((c) => (c.pedidos || 0) >= 2).length;
+
+  const exportar = () => {
+    const filas = visibles.map((c) => ({
+      Nombre: c.nombre, Teléfono: c.telefono || "", Dirección: c.direccion || "", Pedidos: c.pedidos || 0,
+      "Total comprado": Math.round(c.totalComprado || 0), "Último pedido": c.ultimoPedido ? new Date(c.ultimoPedido).toLocaleDateString("es-AR") : "",
+      "Última entrega": c.ultimaEntrega === "envio" ? "Envío" : c.ultimaEntrega === "retiro" ? "Retiro" : "",
+    }));
+    const ws = XLSX.utils.json_to_sheet(filas);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, "Clientes");
+    XLSX.writeFile(wb, "clientes-agua-y-jabon.xlsx");
+  };
+  const waLink = (tel) => {
+    let d = (tel || "").replace(/\D/g, "");
+    if (d.length < 8) return null;
+    if (!d.startsWith("54")) d = "54" + (d.startsWith("9") ? "" : "9") + d.replace(/^0/, "");
+    return `https://wa.me/${d}`;
+  };
+
+  return (
+    <div>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: 8, marginBottom: 12 }}>
+        <div style={{ fontSize: 22, fontWeight: 900 }}>Clientes</div>
+        <div style={{ display: "flex", gap: 6 }}>
+          <button onClick={cargar} style={btn("secundario", "sm")}>Actualizar</button>
+          <button onClick={exportar} disabled={visibles.length === 0} style={btn("secundario", "sm")}><Download size={14} /> Excel</button>
+        </div>
+      </div>
+      <div style={{ display: "flex", gap: 10, marginBottom: 14, flexWrap: "wrap" }}>
+        <MetricCard label="Clientes registrados" value={lista.length} />
+        <MetricCard label="Con dirección (envíos)" value={conEnvio} />
+        <MetricCard label="Volvieron a comprar" value={recurrentes} />
+      </div>
+      {lista.length === 0 ? (
+        <EmptyState text="Todavía no hay clientes. Se van cargando solos cuando alguien hace un pedido desde el catálogo." />
+      ) : (
+        <>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 10 }}>
+            <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Buscar por nombre, teléfono o dirección..." style={{ ...inputStyle, flex: "1 1 220px" }} />
+            <select value={filtro} onChange={(e) => setFiltro(e.target.value)} style={{ ...inputStyle, flex: "0 1 170px" }}>
+              <option value="todos">Todos</option><option value="envio">Piden envío</option><option value="retiro">Retiran en el local</option>
+            </select>
+            <select value={orden} onChange={(e) => setOrden(e.target.value)} style={{ ...inputStyle, flex: "0 1 190px" }}>
+              <option value="reciente">Más recientes</option><option value="pedidos">Más pedidos</option><option value="total">Más compraron</option>
+            </select>
+          </div>
+          <div style={{ background: "#fff", border: "1px solid #E1EAF4", borderRadius: 12 }}>
+            {visibles.length === 0 && <div style={{ padding: 16, color: "#8AA2BC", fontSize: 13 }}>Ningún cliente coincide.</div>}
+            {visibles.map((c) => {
+              const wa = waLink(c.telefono);
+              return (
+                <div key={c.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, padding: "10px 14px", borderBottom: "1px solid #F1F5FA" }}>
+                  <div style={{ minWidth: 0 }}>
+                    <div style={{ fontSize: 14, fontWeight: 700 }}>
+                      {c.nombre}
+                      {(c.pedidos || 0) >= 2 && <span style={{ marginLeft: 6, fontSize: 10.5, fontWeight: 800, color: "#1F7A3D", background: "#EAF6EE", padding: "2px 7px", borderRadius: 6 }}>RECURRENTE</span>}
+                    </div>
+                    <div style={{ fontSize: 12, color: "#5B7791" }}>
+                      {c.telefono || "Sin teléfono"}{c.direccion ? ` · ${c.direccion}` : ""}
+                    </div>
+                    <div style={{ fontSize: 11.5, color: "#8AA2BC" }}>
+                      {c.pedidos || 0} pedido{(c.pedidos || 0) !== 1 ? "s" : ""} · ${fmt(c.totalComprado || 0)}
+                      {c.ultimoPedido ? ` · último ${new Date(c.ultimoPedido).toLocaleDateString("es-AR")}` : ""}
+                      {c.ultimaEntrega ? ` · ${c.ultimaEntrega === "envio" ? "envío" : "retiro"}` : ""}
+                    </div>
+                  </div>
+                  {wa && <a href={wa} target="_blank" rel="noopener noreferrer" style={{ ...btn("secundario", "sm"), textDecoration: "none", flexShrink: 0 }}><MessageSquare size={13} /> WhatsApp</a>}
+                </div>
+              );
+            })}
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
 // ---------------- Historial ----------------
 
 function HistorialTab({ sales, onView, onDelete, methodLabel, onMarcarPagado, onConfirmar }) {
@@ -4140,6 +4248,11 @@ function HistorialTab({ sales, onView, onDelete, methodLabel, onMarcarPagado, on
                       {new Date(s.date).toLocaleString("es-AR")}
                       {s.metodoPrevisto ? ` · Eligió: ${methodLabel[s.metodoPrevisto] || s.metodoPrevisto}` : ""}
                     </div>
+                    {s.entrega && (
+                      <div style={{ fontSize: 12, fontWeight: 700, color: s.entrega === "envio" ? C.azul : "#1F7A3D", marginTop: 2 }}>
+                        {s.entrega === "envio" ? `ENVÍO · ${s.clienteDireccion || ""}` : "RETIRA EN EL LOCAL"}{s.clienteTelefono ? ` · ${s.clienteTelefono}` : ""}
+                      </div>
+                    )}
                   </div>
                   <div style={{ fontSize: 15, fontWeight: 700, color: C.rojo }}>${fmt(s.total)}</div>
                 </button>
@@ -4799,6 +4912,12 @@ function ReceiptModal({ sale, methodLabel, onClose }) {
           <span>{new Date(sale.date).toLocaleString("es-AR")}</span>
         </div>
         {sale.employeeName && <div style={{ fontSize: 11.5, color: "#8AA2BC" }}>Atendió: {sale.employeeName}</div>}
+        {sale.cliente && <div style={{ fontSize: 11.5 }}>Cliente: {sale.cliente}{sale.clienteTelefono ? ` · ${sale.clienteTelefono}` : ""}</div>}
+        {sale.entrega && (
+          <div style={{ fontSize: 11.5, fontWeight: 700 }}>
+            {sale.entrega === "envio" ? `ENVÍO A: ${sale.clienteDireccion || ""}` : "RETIRA EN EL LOCAL"}
+          </div>
+        )}
         <Dashed />
         <div style={{ margin: "8px 0" }}>
           {sale.items.map((i, idx) => {
