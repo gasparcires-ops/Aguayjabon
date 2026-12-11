@@ -13,7 +13,6 @@ export default function ProductCard({ product: p, subcat, qty, onAdd, onDec, onO
   const precio = precioEfectivo(p);
   const enOferta = !!p.enOferta;
   const pctOff = enOferta && p.price > 0 && precio < p.price ? Math.round((1 - precio / p.price) * 100) : 0;
-  const pocoStock = p.stock > 0 && p.stock <= 5;
   const tieneVariantes = p.modifiers && p.modifiers.length > 0;
   const qtyMostrada = tieneVariantes ? 0 : qty;
 
@@ -118,11 +117,7 @@ export default function ProductCard({ product: p, subcat, qty, onAdd, onDec, onO
       }}>
         {p.name}
       </div>
-      {pocoStock ? (
-        <div style={{ fontSize: 11.5, fontWeight: 800, color: C.ambar, marginTop: 2 }}>¡Quedan {p.stock}!</div>
-      ) : subcat ? (
-        <div style={{ fontSize: 11.5, fontWeight: 600, color: C.textoTenue, marginTop: 2 }}>{subcat}</div>
-      ) : null}
+      {subcat && <div style={{ fontSize: 11.5, fontWeight: 600, color: C.textoTenue, marginTop: 2 }}>{subcat}</div>}
     </div>
   );
 }

@@ -1,3 +1,4 @@
+import { ingresoNeto } from "./pagos";
 // ---------------------------------------------------------------------------
 // Reporte compacto del negocio, pensado para que lo lea Claude (o cualquier
 // asistente) y lo interprete: datos ya resumidos + ventas en crudo en formato
@@ -38,7 +39,7 @@ export function generarReporte({ sales, products, categories, compras = [], caja
       const gananciaBruta = s.items.reduce((a, i) => a + (i.price - costoItem(i)) * i.qty, 0);
       return {
         s, fecha,
-        total: s.total || 0,
+        total: ingresoNeto(s),
         ganancia: gananciaBruta - (s.discountAmount || 0),
         unidades: s.items.reduce((a, i) => a + i.qty, 0),
         origen: s.origen || "mostrador",
@@ -76,7 +77,7 @@ export function generarReporte({ sales, products, categories, compras = [], caja
   const unidTot = ventas.reduce((a, v) => a + v.unidades, 0);
   H("1. RESUMEN GENERAL");
   P(`- Ventas registradas: ${ventas.length} · Vendido: $${r0(totalV)} · Ganancia: $${r0(totalG)} (${pct(totalV > 0 ? (totalG / totalV) * 100 : null)} del vendido) · Ticket promedio: $${r0(ventas.length ? totalV / ventas.length : 0)} · Unidades: ${unidTot}`);
-  P(`- Descuentos otorgados: $${r0(descTot)} (${pct(totalV + descTot > 0 ? (descTot / (totalV + descTot)) * 100 : null)} de lo que se hubiera vendido sin descuento) · Recargos cobrados (crédito/Mercado Pago): $${r0(recTot)}`);
+  P(`- Descuentos otorgados: $${r0(descTot)} (${pct(totalV + descTot > 0 ? (descTot / (totalV + descTot)) * 100 : null)} de lo que se hubiera vendido sin descuento) · Recargos por retención de posnet/QR cobrados al cliente (no son ingreso): $${r0(recTot)}`);
   P(`- Productos cargados: ${products.length} · Categorías: ${categories.length} · Ventas sin costo cargado (ganancia no confiable): ${ventas.filter((v) => v.s.items.some((i) => costoItem(i) <= 0)).length}`);
 
   // ---- por mes ----

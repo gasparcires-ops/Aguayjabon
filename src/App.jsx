@@ -5,20 +5,20 @@ import {
   Users, BarChart3, Tag, Percent, LogOut, Lock, ChevronRight, Sliders,
   Download, ScanBarcode, Upload, FileSpreadsheet, Banknote, MessageSquare,
   TrendingUp, Wand2, Smartphone, Landmark, MoreHorizontal, Copy, PackagePlus,
-  DollarSign, CircleAlert, Check, ClipboardList, Image as ImageIcon, Truck,
+  DollarSign, CircleAlert, Check, ClipboardList, Image as ImageIcon, Truck, Bell,
 } from "lucide-react";
 import { getData, setData, deleteData, uploadProductImage } from "./lib/storage";
 import { agregarLoteStock, sincronizarLotesConStock, consumirFIFO, restaurarLote, lotesEfectivos, conCostoVigente } from "./lib/lotes";
 import { coincide, buscar } from "./lib/buscar";
 import { generarReporte } from "./lib/reporte";
+import { calcularSugerencias } from "./lib/sugerencias";
+import { RETENCIONES, conRetencion, ingresoNeto, pctRetencion } from "./lib/pagos";
 import { descargarEtiquetasPDF } from "./lib/etiquetas";
 import * as XLSX from "xlsx";
 import JsBarcode from "jsbarcode";
 import { C, F, btn, iconBtn, card, chip as chipStyle, input as inputBase, badgeStock } from "./ui";
 
 const LOW_STOCK = 5;
-// Recargo según medio de pago (se suma sobre el total ya con descuento aplicado)
-const SURCHARGE_RATES = { credito: 0.10, mercadopago: 0.01 };
 const sans = "Nunito, system-ui, -apple-system, sans-serif";
 const mono = "ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace";
 
@@ -77,6 +77,7 @@ export default function PuntoDeVenta() {
   const [loginError, setLoginError] = useState("");
 
   const [tab, setTab] = useState("inicio");
+  const [notifDescartadas, setNotifDescartadas] = useState({}); // id -> fecha en que se ocultó
   const [alertasSistema, setAlertasSistema] = useState([]); // avisos de cosas raras (ventas bajo costo, precios sospechosos)
   const [cart, setCart] = useState([]); // {lineId, productId, name, price, modifiers:[{name,price}], qty}
   const [search, setSearch] = useState("");
@@ -139,6 +140,7 @@ export default function PuntoDeVenta() {
     setPresupuestoNextNum(await load("presupuesto_next_num", 1));
     setPresupuestos(await load("presupuestos", []));
     setAlertasSistema(await load("alertas_sistema", []));
+    setNotifDescartadas(await load("notif_descartadas", {}));
   };
 
   useEffect(() => {
@@ -484,15 +486,16 @@ export default function PuntoDeVenta() {
       discountAmount = Math.min(discountAmount, subtotal);
     }
     const totalSinRecargo = subtotal - discountAmount;
-    const surchargeRate = (payMethod && SURCHARGE_RATES[payMethod]) || 0;
-    const surchargeAmount = totalSinRecargo * surchargeRate;
+    // Lo que el local quiere recibir es totalSinRecargo; con débito/crédito/QR se le
+    // suma lo que retiene el posnet/QR para que llegue exacto esa plata.
+    const ret = conRetencion(totalSinRecargo, payMethod);
     return {
       subtotal,
       discountAmount,
       totalSinRecargo,
-      surchargeRate,
-      surchargeAmount,
-      total: totalSinRecargo + surchargeAmount,
+      surchargeRate: ret.rate,
+      surchargeAmount: ret.recargo,
+      total: ret.total,
     };
   }, [cart, discount, payMethod]);
 
@@ -588,6 +591,7 @@ export default function PuntoDeVenta() {
       discountAmount: cartTotals.discountAmount,
       surchargeRate: pending ? 0 : cartTotals.surchargeRate,
       surchargeAmount: pending ? 0 : cartTotals.surchargeAmount,
+      retencion: !pending && cartTotals.surchargeAmount > 0, // el recargo es lo que retiene el posnet/QR
       total: pending ? cartTotals.totalSinRecargo : cartTotals.total,
       method: pending ? null : payMethod,
       pending: pending,
@@ -615,7 +619,14 @@ export default function PuntoDeVenta() {
       const fsales = await getData("sales");
       if (fsales !== null && fsales !== undefined) freshSales = fsales;
     } catch (e) {}
-    const next = freshSales.map((s) => (s.id === saleId ? { ...s, pending: false, method, paidAt: s.date, date: new Date().toISOString() } : s));
+    const next = freshSales.map((s) => {
+      if (s.id !== saleId) return s;
+      const ret = conRetencion(s.total, method); // si cobra con tarjeta/QR, se suma la retención
+      return {
+        ...s, pending: false, method, paidAt: s.date, date: new Date().toISOString(),
+        surchargeRate: ret.rate, surchargeAmount: ret.recargo, retencion: ret.recargo > 0, total: ret.total,
+      };
+    });
     saveSales(next);
   };
   const marcarComoConfirmado = async (saleId) => {
@@ -723,7 +734,7 @@ export default function PuntoDeVenta() {
   };
   // Carga de stock con costo propio (panel dedicado "Cargar stock"). Además
   // de sumar al producto, registra el movimiento en un historial de compras.
-  const cargarStockConCosto = async (productId, qty, costoUnitario) => {
+  const cargarStockConCosto = async (productId, qty, costoUnitario, nuevoPrecio = null) => {
     if (!qty || qty <= 0) return;
     let freshProducts = products;
     let freshCompras = compras;
@@ -735,10 +746,20 @@ export default function PuntoDeVenta() {
     } catch (e) {}
     const product = freshProducts.find((p) => p.id === productId);
     if (!product) return;
-    const nextProducts = freshProducts.map((p) => (p.id === productId ? agregarLoteStock(p, qty, costoUnitario) : p));
+    const cambiaPrecio = nuevoPrecio !== null && nuevoPrecio > 0 && nuevoPrecio !== product.price;
+    if (cambiaPrecio) {
+      const av = avisoPrecio({ ...product, cost: costoUnitario }, nuevoPrecio);
+      if (av) logAlertas([{ tipo: "precioRaro", texto: `${product.name}: ${av} (cargando stock)` }]);
+    }
+    const nextProducts = freshProducts.map((p) => {
+      if (p.id !== productId) return p;
+      const conLote = agregarLoteStock(p, qty, costoUnitario);
+      return cambiaPrecio ? { ...conLote, price: nuevoPrecio } : conLote;
+    });
     const compra = {
       id: uid(), date: new Date().toISOString(), productId, productName: product.name,
       qty, costoUnitario, total: qty * costoUnitario,
+      ...(cambiaPrecio ? { precioAnterior: product.price, precioNuevo: nuevoPrecio } : {}),
     };
     const nextCompras = [compra, ...freshCompras];
     saveProducts(nextProducts);
@@ -834,6 +855,7 @@ export default function PuntoDeVenta() {
     if (tocoStock) saveProducts(workProducts);
     if (tocoMayoristas) saveProductosMayoristas(workMayoristas);
 
+    const ret = pending ? conRetencion(0, null) : conRetencion(total, method);
     const sale = {
       id: uid(),
       number: freshSales.length + 1,
@@ -845,8 +867,8 @@ export default function PuntoDeVenta() {
       items,
       subtotal: total,
       discountType: null, discountValue: 0, discountAmount: 0,
-      surchargeRate: 0, surchargeAmount: 0,
-      total,
+      surchargeRate: ret.rate, surchargeAmount: ret.recargo, retencion: ret.recargo > 0,
+      total: pending ? total : ret.total,
       // Pendiente de pago: el stock ya salió, pero no suma en lo vendido ni en
       // la caja hasta que se marque como cobrado (con la forma de pago real).
       method: pending ? null : method,
@@ -1147,7 +1169,19 @@ export default function PuntoDeVenta() {
     URL.revokeObjectURL(url);
   };
 
-  const methodLabel = { efectivo: "Efectivo", transferencia: "Transferencia", debito: "Débito", credito: "Crédito", mercadopago: "Mercado Pago", otros: "Otros" };
+  const sugerencias = useMemo(
+    () => calcularSugerencias({ sales, products, categories, cajaHistorial }),
+    [sales, products, categories, cajaHistorial],
+  );
+  const sugerenciasVisibles = sugerencias.filter((s) => {
+    const t = notifDescartadas[s.id];
+    return !t || Date.now() - new Date(t).getTime() > 7 * 86400000;
+  });
+  const notifUrgentes = sugerenciasVisibles.filter((s) => s.nivel === "urgente").length;
+  const descartarNotif = (id) => { const n = { ...notifDescartadas, [id]: new Date().toISOString() }; setNotifDescartadas(n); persist("notif_descartadas", n); };
+  const restaurarNotifs = () => { setNotifDescartadas({}); persist("notif_descartadas", {}); };
+
+  const methodLabel = { efectivo: "Efectivo", transferencia: "Transferencia", debito: "Débito", credito: "Crédito", mercadopago: "QR", otros: "Otros" };
   const methodIcon = { efectivo: Wallet, transferencia: ArrowLeftRight, debito: CreditCard, credito: CreditCard, mercadopago: Smartphone, otros: MoreHorizontal };
 
   if (!loaded) {
@@ -1181,7 +1215,7 @@ export default function PuntoDeVenta() {
 
   const soldToday = sales
     .filter((s) => new Date(s.date).toDateString() === new Date().toDateString() && !s.pending)
-    .reduce((a, s) => a + s.total, 0);
+    .reduce((a, s) => a + ingresoNeto(s), 0);
   const pendingProductsCount = products.filter((p) => !p.price || p.price === 0 || !p.cost || p.cost === 0).length;
   const pedidosWebSinConfirmar = sales.filter((s) => s.origen === "catalogo" && !s.confirmado).length;
 
@@ -1249,6 +1283,7 @@ export default function PuntoDeVenta() {
           <div className="sidebar-nav-primary">
             {[
               { id: "vender", label: "Vender", icon: ShoppingCart },
+              { id: "notificaciones", label: "Notificaciones", icon: Bell, badge: notifUrgentes },
               { id: "articulos", label: "Productos", icon: Package },
               { id: "cargarStock", label: "Cargar stock", icon: PackagePlus },
               { id: "caja", label: "Caja del día", icon: Banknote },
@@ -1266,6 +1301,7 @@ export default function PuntoDeVenta() {
                   fontSize: 15.5, whiteSpace: "nowrap", width: "100%", textAlign: "left",
                 }}>
                   <Icon size={18} /> {t.label}
+                  {t.badge > 0 && <span style={{ marginLeft: "auto", background: "#EF4444", color: "#fff", borderRadius: 999, fontSize: 11.5, fontWeight: 800, minWidth: 20, height: 20, padding: "0 6px", display: "inline-flex", alignItems: "center", justifyContent: "center" }}>{t.badge}</span>}
                 </button>
               );
             })}
@@ -1375,6 +1411,14 @@ export default function PuntoDeVenta() {
           <CargarStockTab products={products} compras={compras} onCargar={cargarStockConCosto} />
         )}
         {tab === "clientes" && <ClientesTab />}
+        {tab === "notificaciones" && (
+          <NotificacionesTab
+            sugerencias={sugerenciasVisibles} products={products}
+            nDescartadas={sugerencias.length - sugerenciasVisibles.length}
+            onDescartar={descartarNotif} onRestaurar={restaurarNotifs}
+            onEditar={(p) => { setTab("articulos"); openEditProduct(p); }} onIrA={(t) => setTab(t)}
+          />
+        )}
         {tab === "precios" && <PreciosTab products={products} categories={categories} onAplicar={aplicarPrecios} />}
         {tab === "presupuestos" && (
           <PresupuestosTab products={products} presupuestos={presupuestos} onGenerar={generarPresupuesto} onVer={setPresupuestoGenerado} onEliminar={eliminarPresupuesto} />
@@ -1795,9 +1839,14 @@ function VenderTab({
                   </div>
                 )}
                 {cartTotals.surchargeAmount > 0 && (
-                  <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, color: "#1B4F9C", marginBottom: 3 }}>
-                    <span>Recargo {methodLabel[payMethod]} ({Math.round(cartTotals.surchargeRate * 100)}%)</span><span>+${fmt(cartTotals.surchargeAmount)}</span>
-                  </div>
+                  <>
+                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, color: "#5B7791", marginBottom: 3 }}>
+                      <span>Vos recibís</span><span>${fmt(cartTotals.totalSinRecargo)}</span>
+                    </div>
+                    <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12.5, color: "#1B4F9C", marginBottom: 3 }}>
+                      <span>Retención {methodLabel[payMethod]} ({pctRetencion(cartTotals.surchargeRate)}), la paga el cliente</span><span>+${fmt(cartTotals.surchargeAmount)}</span>
+                    </div>
+                  </>
                 )}
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
                   <span style={{ fontSize: 14, color: "#5B7791", fontWeight: 600 }}>TOTAL</span>
@@ -2786,7 +2835,7 @@ function ResumenTab({ sales, categories, employees, range, setRange, products, m
   const [hasta, setHasta] = useState("");
   const pendingCount = sales.filter((s) => s.pending).length;
   const filtered = sales.filter((s) => inRange(s.date, range, desde, hasta) && !s.pending);
-  const total = filtered.reduce((a, s) => a + s.total, 0);
+  const total = filtered.reduce((a, s) => a + ingresoNeto(s), 0);
   const count = filtered.length;
 
   // El costo de cada línea se toma del que quedó grabado en la venta (el que
@@ -2807,12 +2856,12 @@ function ResumenTab({ sales, categories, employees, range, setRange, products, m
   const hayCostos = products.some((p) => p.cost > 0) || sales.some((s) => s.items.some((i) => i.cost > 0));
 
   const byMethod = {};
-  filtered.forEach((s) => { byMethod[s.method] = (byMethod[s.method] || 0) + s.total; });
+  filtered.forEach((s) => { byMethod[s.method] = (byMethod[s.method] || 0) + ingresoNeto(s); });
 
   const byEmployee = {};
   filtered.forEach((s) => {
     const key = s.employeeName || "Sin asignar";
-    byEmployee[key] = (byEmployee[key] || 0) + s.total;
+    byEmployee[key] = (byEmployee[key] || 0) + ingresoNeto(s);
   });
 
   const productAgg = {};
@@ -2985,7 +3034,7 @@ function PanelTab({ sales, categories, products, onEditProduct, methodLabel, onD
         monto = items.reduce((a, i) => a + i.price * i.qty, 0);
         ganancia = items.reduce((a, i) => a + (i.price - costoItem(i)) * i.qty, 0);
       } else {
-        monto = s.total;
+        monto = ingresoNeto(s);
         ganancia = s.items.reduce((a, i) => a + (i.price - costoItem(i)) * i.qty, 0) - (s.discountAmount || 0);
       }
       out.push({ s, fecha: new Date(s.date), monto, ganancia, items });
@@ -3569,6 +3618,7 @@ function CargarStockTab({ products, compras, onCargar }) {
   const [seleccionado, setSeleccionado] = useState(null);
   const [qty, setQty] = useState("");
   const [costo, setCosto] = useState("");
+  const [precio, setPrecio] = useState("");
   const [okMsg, setOkMsg] = useState("");
 
   const norm = (s) => (s || "").toLowerCase();
@@ -3581,20 +3631,34 @@ function CargarStockTab({ products, compras, onCargar }) {
     setSearch("");
     setQty("");
     setCosto(p.ultimoCosto || p.cost ? String(p.ultimoCosto || p.cost) : "");
+    setPrecio(p.price ? String(p.price) : "");
   };
+
+  // Rentabilidad con la que venía trabajando el artículo: precio actual sobre el último costo.
+  const costoRef = seleccionado ? seleccionado.ultimoCosto || seleccionado.cost || 0 : 0;
+  const costoNuevoNum = parseFloat(costo);
+  const precioNum = parseFloat(precio);
+  const margenActual = seleccionado && costoRef > 0 && seleccionado.price > 0 ? ((seleccionado.price - costoRef) / costoRef) * 100 : null;
+  const margenNuevo = costoNuevoNum > 0 && precioNum > 0 ? ((precioNum - costoNuevoNum) / costoNuevoNum) * 100 : null;
+  const cambioCosto = costoRef > 0 && costoNuevoNum > 0 && Math.abs(costoNuevoNum - costoRef) > 0.005;
+  // precio que conserva el mismo margen, redondeado hacia arriba a $10
+  const precioSugerido = cambioCosto && margenActual !== null ? Math.ceil((costoNuevoNum * (seleccionado.price / costoRef)) / 10) * 10 : null;
+  const sugerenciaVigente = precioSugerido !== null && Math.abs(precioSugerido - (precioNum || 0)) >= 1;
+  const unidadesCostoViejo = seleccionado ? lotesEfectivos(seleccionado).filter((l) => l.qty > 0).reduce((a, l) => a + l.qty, 0) : 0;
 
   const registrar = () => {
     const qtyNum = parseInt(qty, 10);
     const costoNum = parseFloat(costo);
     if (!seleccionado || !qtyNum || qtyNum <= 0 || isNaN(costoNum) || costoNum < 0) return;
-    onCargar(seleccionado.id, qtyNum, costoNum);
+    onCargar(seleccionado.id, qtyNum, costoNum, !isNaN(precioNum) && precioNum > 0 ? precioNum : null);
     const enCola = lotesEfectivos(seleccionado).filter((l) => l.qty > 0);
     const hayAnteriores = enCola.length > 0 && enCola[0].costoUnitario !== costoNum;
-    setOkMsg(`Se cargaron ${qtyNum} un. de "${seleccionado.name}" a $${fmt(costoNum)} c/u.` + (hayAnteriores ? ` Primero se venden las ${enCola.reduce((a, l) => a + l.qty, 0)} que ya tenías (desde $${fmt(enCola[0].costoUnitario)}); el costo del producto cambia solo cuando se agoten.` : ""));
+    setOkMsg(`Se cargaron ${qtyNum} un. de "${seleccionado.name}" a $${fmt(costoNum)} c/u.` + (precioNum > 0 && precioNum !== seleccionado.price ? ` Precio de venta: $${fmt(seleccionado.price)} → $${fmt(precioNum)}.` : "") + (hayAnteriores ? ` Primero se venden las ${enCola.reduce((a, l) => a + l.qty, 0)} que ya tenías (desde $${fmt(enCola[0].costoUnitario)}); el costo del producto cambia solo cuando se agoten.` : ""));
     setTimeout(() => setOkMsg(""), 3500);
     setSeleccionado(null);
     setQty("");
     setCosto("");
+    setPrecio("");
   };
 
   const totalInvertidoHistorial = compras.reduce((a, c) => a + (c.total || 0), 0);
@@ -3645,7 +3709,33 @@ function CargarStockTab({ products, compras, onCargar }) {
             <Field label="Costo unitario" style={{ flex: 1 }}>
               <input type="number" min="0" step="0.01" value={costo} onChange={(e) => setCosto(e.target.value)} placeholder="0.00" style={inputStyle} />
             </Field>
+            <Field label="Precio de venta" style={{ flex: 1 }}>
+              <input type="number" min="0" step="0.01" value={precio} onChange={(e) => setPrecio(e.target.value)} placeholder="0.00" style={inputStyle} />
+            </Field>
           </div>
+          {margenNuevo !== null && (
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", fontSize: 13, marginBottom: 10 }}>
+              <span style={{ fontWeight: 800, color: margenNuevo < 0 ? "#B3261E" : margenNuevo < MARGEN_MINIMO ? "#A85C06" : "#1A7A44" }}>
+                Ganancia: {margenNuevo.toFixed(0)}% (${fmt(precioNum - costoNuevoNum)} por unidad)
+              </span>
+              {margenActual !== null && <span style={{ color: "#8AA2BC" }}>· venías con {margenActual.toFixed(0)}%</span>}
+              {margenNuevo < 0 && <span style={{ color: "#B3261E", fontWeight: 700 }}>⚠️ Precio por debajo del costo</span>}
+            </div>
+          )}
+          {sugerenciaVigente && (
+            <div style={{ background: "#FFF8E6", border: "1px solid #F5D78A", borderRadius: 10, padding: "10px 12px", marginBottom: 10 }}>
+              <div style={{ fontSize: 13, color: "#7A5200", fontWeight: 600, marginBottom: 6 }}>
+                El costo pasó de ${fmt(costoRef)} a ${fmt(costoNuevoNum)} ({costoNuevoNum > costoRef ? "+" : ""}{(((costoNuevoNum - costoRef) / costoRef) * 100).toFixed(0)}%).
+                Para mantener tu ganancia de {margenActual.toFixed(0)}%, el precio tendría que ser <b>${fmt(precioSugerido)}</b> (hoy está en ${fmt(seleccionado.price)}).
+              </div>
+              <button onClick={() => setPrecio(String(precioSugerido))} style={btn("secundario", "sm")}>Usar ${fmt(precioSugerido)}</button>
+              {unidadesCostoViejo > 0 && costoNuevoNum > costoRef && (
+                <div style={{ fontSize: 11.5, color: "#8AA2BC", marginTop: 6 }}>
+                  Ojo: todavía tenés {unidadesCostoViejo} un. del costo anterior; el precio nuevo se aplica a todo el producto desde ya.
+                </div>
+              )}
+            </div>
+          )}
           {qty && costo && !isNaN(parseFloat(costo)) && (
             <div style={{ fontSize: 12.5, color: "#5B7791", marginBottom: 10 }}>
               Total de esta carga: <strong>${fmt((parseInt(qty, 10) || 0) * parseFloat(costo))}</strong>
@@ -3672,7 +3762,7 @@ function CargarStockTab({ products, compras, onCargar }) {
               <div>
                 <div style={{ fontSize: 13, fontWeight: 600 }}>{c.productName}</div>
                 <div style={{ fontSize: 11.5, color: "#8AA2BC" }}>
-                  {new Date(c.date).toLocaleString("es-AR")} · {c.qty} un. a ${fmt(c.costoUnitario)}
+                  {new Date(c.date).toLocaleString("es-AR")} · {c.qty} un. a ${fmt(c.costoUnitario)}{c.precioNuevo ? ` · precio $${fmt(c.precioAnterior)} → $${fmt(c.precioNuevo)}` : ""}
                 </div>
               </div>
               <div style={{ fontSize: 13.5, fontWeight: 700 }}>${fmt(c.total)}</div>
@@ -3757,7 +3847,7 @@ function MayoristasTab({ productosMayoristas, products, sales, methodLabel, meth
                    {s.pending && (payingId === s.id ? (
                      <div style={{ display: "flex", gap: 6, marginTop: 8, flexWrap: "wrap" }}>
                        <select value={payChoice} onChange={(e) => setPayChoice(e.target.value)} style={{ ...inputStyle, flex: 1, minWidth: 120 }}>
-                         {Object.keys(methodLabel).map((m) => <option key={m} value={m}>{methodLabel[m]}</option>)}
+                         {Object.keys(methodLabel).map((m) => <option key={m} value={m}>{methodLabel[m]}{RETENCIONES[m] ? ` · cobrar $${fmt(conRetencion(s.total, m).total)}` : ""}</option>)}
                        </select>
                        <button onClick={() => { onMarcarPagado(s.id, payChoice); setPayingId(null); }} style={btn("primario", "sm")}>Confirmar cobro</button>
                        <button onClick={() => setPayingId(null)} style={btn("terciario", "sm")}>Cancelar</button>
@@ -4069,8 +4159,13 @@ function VentaMayoristaPanel({ productosMayoristas, products, methodLabel, metho
             })}
           </div>
 
+          {RETENCIONES[method] > 0 && (
+            <div style={{ fontSize: 12.5, color: "#1B4F9C", margin: "-4px 0 8px", fontWeight: 600 }}>
+              Cobrale ${fmt(conRetencion(totalCarrito, method).total)} al cliente: incluye ${fmt(conRetencion(totalCarrito, method).recargo)} de retención {methodLabel[method]} ({pctRetencion(RETENCIONES[method])}) y vos recibís ${fmt(totalCarrito)}.
+            </div>
+          )}
           <button onClick={() => confirmar(false)} disabled={!method} style={{ ...btn("primario", "lg"), width: "100%", opacity: method ? 1 : 0.5 }}>
-            {!method ? "Elegí una forma de pago" : `Registrar venta cobrada · $${fmt(totalCarrito)}`}
+            {!method ? "Elegí una forma de pago" : `Registrar venta cobrada · $${fmt(conRetencion(totalCarrito, method).total)}`}
           </button>
           <div style={{ textAlign: "center", fontSize: 12, color: "#8AA2BC", margin: "8px 0" }}>— o, si todavía no paga —</div>
           <button onClick={() => confirmar(true)} disabled={!cliente.trim()} style={{ ...btn("secundario", "lg"), width: "100%", opacity: cliente.trim() ? 1 : 0.5 }}>
@@ -4108,6 +4203,90 @@ function BarRow({ label, value, max }) {
       <div style={{ height: 6, background: "#EDF2F8", borderRadius: 4 }}>
         <div style={{ height: 6, width: `${max ? (value / max) * 100 : 0}%`, background: "#1B4F9C", borderRadius: 4 }} />
       </div>
+    </div>
+  );
+}
+
+// ---------------- Notificaciones (sugerencias automáticas) ----------------
+
+const NIVELES_NOTIF = {
+  urgente: { titulo: "Para mirar hoy", color: "#B3261E", fondo: "#FDECEC", borde: "#F4CFCB", Icon: AlertTriangle },
+  oportunidad: { titulo: "Oportunidades para vender y ganar más", color: "#1A7A44", fondo: "#EAF6EE", borde: "#BFE8CE", Icon: TrendingUp },
+  info: { titulo: "Datos que conviene saber", color: "#1B4F9C", fondo: "#EAF1FC", borde: "#C9DAF4", Icon: BarChart3 },
+  tip: { titulo: "Tip", color: "#6B3FB5", fondo: "#F3ECFD", borde: "#DCCBF5", Icon: Wand2 },
+};
+
+function NotificacionesTab({ sugerencias, products, onDescartar, onEditar, onIrA, nDescartadas, onRestaurar }) {
+  const [abiertas, setAbiertas] = useState({});
+  const grupos = ["urgente", "oportunidad", "info", "tip"].map((n) => ({ n, items: sugerencias.filter((s) => s.nivel === n) })).filter((g) => g.items.length > 0);
+  const total = sugerencias.filter((s) => s.nivel !== "tip").length;
+
+  return (
+    <div>
+      <div style={{ fontSize: 22, fontWeight: 900, marginBottom: 4 }}>Notificaciones</div>
+      <div style={{ fontSize: 13, color: "#5B7791", marginBottom: 16 }}>
+        El sistema revisa tus ventas, stock, costos y precios, y te avisa lo que en el día a día cuesta ver. Se actualiza solo con cada venta y cada carga de stock.
+      </div>
+      {total === 0 && (
+        <div style={{ background: "#EAF6EE", border: "1px solid #BFE8CE", borderRadius: 12, padding: "14px 16px", color: "#1A7A44", fontWeight: 700, marginBottom: 16 }}>
+          Por ahora no hay nada que atender. Todo en orden. 👌
+        </div>
+      )}
+      {grupos.map(({ n, items }) => {
+        const cfg = NIVELES_NOTIF[n];
+        const Icon = cfg.Icon;
+        return (
+          <div key={n} style={{ marginBottom: 18 }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 13.5, fontWeight: 900, color: cfg.color, marginBottom: 8, textTransform: "uppercase", letterSpacing: "0.04em" }}>
+              <Icon size={15} /> {cfg.titulo} ({items.length})
+            </div>
+            <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+              {items.map((s) => {
+                const abierta = abiertas[s.id] !== false; // por defecto abiertas
+                return (
+                  <div key={s.id} style={{ background: "#fff", border: `1.5px solid ${cfg.borde}`, borderLeft: `5px solid ${cfg.color}`, borderRadius: 12, padding: "12px 14px" }}>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: 8 }}>
+                      <div style={{ fontSize: 14.5, fontWeight: 800, color: "#10243D", lineHeight: 1.25 }}>{s.titulo}</div>
+                      <button onClick={() => onDescartar(s.id)} title="Ya lo vi, ocultar por unos días" style={{ border: "none", background: "none", color: "#8AA2BC", flexShrink: 0, padding: 2 }}><X size={16} /></button>
+                    </div>
+                    {s.texto && <div style={{ fontSize: 13, color: "#44607A", marginTop: 4, lineHeight: 1.4 }}>{s.texto}</div>}
+                    {s.items && s.items.length > 0 && (
+                      <div style={{ marginTop: 8 }}>
+                        {abierta && (
+                          <div style={{ background: cfg.fondo, borderRadius: 9, padding: "4px 10px" }}>
+                            {s.items.map((it, idx) => {
+                              const p = it.id ? products.find((x) => x.id === it.id) : null;
+                              return (
+                                <div key={idx} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, padding: "6px 0", borderTop: idx ? `1px solid ${cfg.borde}` : "none" }}>
+                                  <div style={{ minWidth: 0 }}>
+                                    <div style={{ fontSize: 13, fontWeight: 700, color: "#10243D" }}>{it.label}</div>
+                                    <div style={{ fontSize: 11.5, color: "#5B7791" }}>{it.detalle}</div>
+                                  </div>
+                                  {p && <button onClick={() => onEditar(p)} style={{ ...btn("secundario", "sm"), flexShrink: 0 }}>Editar</button>}
+                                </div>
+                              );
+                            })}
+                            {s.mas && <div style={{ fontSize: 11.5, color: "#5B7791", padding: "4px 0" }}>{s.mas}</div>}
+                          </div>
+                        )}
+                        <button onClick={() => setAbiertas({ ...abiertas, [s.id]: !abierta })} style={{ background: "none", border: "none", color: cfg.color, fontSize: 12, fontWeight: 800, padding: "6px 0 0" }}>
+                          {abierta ? "Ocultar lista" : "Ver lista"}
+                        </button>
+                      </div>
+                    )}
+                    {s.accion && (
+                      <button onClick={() => onIrA(s.accion.tab)} style={{ ...btn("primario", "sm"), marginTop: 8 }}>{s.accion.texto}</button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        );
+      })}
+      {nDescartadas > 0 && (
+        <button onClick={onRestaurar} style={{ ...btn("terciario", "sm") }}>Volver a mostrar las {nDescartadas} que ocultaste</button>
+      )}
     </div>
   );
 }
@@ -4223,7 +4402,7 @@ function ClientesTab() {
 function HistorialTab({ sales, onView, onDelete, methodLabel, onMarcarPagado, onConfirmar }) {
   const [payingId, setPayingId] = useState(null);
   const [payMethodChoice, setPayMethodChoice] = useState("efectivo");
-  const totalHoy = sales.filter((s) => new Date(s.date).toDateString() === new Date().toDateString() && !s.pending).reduce((a, s) => a + s.total, 0);
+  const totalHoy = sales.filter((s) => new Date(s.date).toDateString() === new Date().toDateString() && !s.pending).reduce((a, s) => a + ingresoNeto(s), 0);
   const sinConfirmar = sales.filter((s) => s.origen === "catalogo" && !s.confirmado);
   const pendientes = sales.filter((s) => s.pending && !(s.origen === "catalogo" && !s.confirmado));
   const cobradas = sales.filter((s) => !s.pending);
@@ -4287,7 +4466,7 @@ function HistorialTab({ sales, onView, onDelete, methodLabel, onMarcarPagado, on
                 {payingId === s.id ? (
                   <div style={{ display: "flex", gap: 6, marginTop: 8, flexWrap: "wrap" }}>
                     <select value={payMethodChoice} onChange={(e) => setPayMethodChoice(e.target.value)} style={{ ...inputStyle, flex: 1, minWidth: 120 }}>
-                      {Object.keys(methodLabel).map((m) => <option key={m} value={m}>{methodLabel[m]}</option>)}
+                      {Object.keys(methodLabel).map((m) => <option key={m} value={m}>{methodLabel[m]}{RETENCIONES[m] ? ` · cobrar $${fmt(conRetencion(s.total, m).total)}` : ""}</option>)}
                     </select>
                     <button onClick={() => { onMarcarPagado(s.id, payMethodChoice); setPayingId(null); }} style={btn("primario", "sm")}>Confirmar cobro</button>
                     <button onClick={() => setPayingId(null)} style={btn("terciario", "sm")}>Cancelar</button>
@@ -4944,7 +5123,7 @@ function ReceiptModal({ sale, methodLabel, onClose }) {
           <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "#A85C06" }}><span>Descuento</span><span>-${fmt(sale.discountAmount)}</span></div>
         )}
         {sale.surchargeAmount > 0 && (
-          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "#1B4F9C" }}><span>Recargo ({Math.round((sale.surchargeRate || 0) * 100)}%)</span><span>+${fmt(sale.surchargeAmount)}</span></div>
+          <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "#1B4F9C" }}><span>{sale.retencion ? "Retención posnet/QR" : "Recargo"} ({pctRetencion(sale.surchargeRate || 0)})</span><span>+${fmt(sale.surchargeAmount)}</span></div>
         )}
         <div style={{ display: "flex", justifyContent: "space-between", fontSize: 15, fontWeight: 700, margin: "8px 0" }}>
           <span>TOTAL</span><span>${fmt(sale.total)}</span>
